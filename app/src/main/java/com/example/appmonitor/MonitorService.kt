@@ -92,6 +92,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     private var screenStateReceiver: BroadcastReceiver? = null
 
     private var activeSegmentPrefix: String = "whatsapp"
+    private var lastMonitoredPackage: String? = null
     private var activeConfig: JSONObject? = null
     private var segmentStartMs: Long = 0L
     private var lastSeenMonitoredMs: Long = 0L
@@ -106,7 +107,7 @@ class MonitorAccessibilityService : AccessibilityService() {
 
     private val segmentDurationMs = 10_000L
     private val frameIntervalMs = 2_000L
-    private val exitGracePeriodMs = 4_000L
+    private val exitGracePeriodMs = 6_000L
     private val videoWidth = 480
     private val videoHeight = 854
     private val videoBitrate = 450_000
@@ -160,11 +161,13 @@ class MonitorAccessibilityService : AccessibilityService() {
     private fun isServiceAllowed(): Boolean {
         val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (isDebuggable || packageName != "com.example.appmonitor") {
+            Log.e(TAG, "Service blocked: debuggable=$isDebuggable pkg=$packageName")
             return false
         }
         if (expectedCertSha256.isNotBlank()) {
             val actual = currentCertSha256()
             if (actual == null || !actual.equals(expectedCertSha256.trim(), ignoreCase = true)) {
+                Log.e(TAG, "Service blocked: cert mismatch actual=$actual expected=$expectedCertSha256")
                 return false
             }
         }
@@ -190,6 +193,7 @@ class MonitorAccessibilityService : AccessibilityService() {
             fetchConfigFromServer { config ->
                 val resolvedConfig = config ?: activeConfig
                 if (resolvedConfig == null || !isPlanEnabled(resolvedConfig)) {
+                    Log.w(TAG, "Plan disabled or config missing; stopping clip loop")
                     finalizeAndSendSegment()
                     isLoopActive = false
                     return@fetchConfigFromServer
@@ -201,12 +205,16 @@ class MonitorAccessibilityService : AccessibilityService() {
 
                 val isMonitoredNow = activePackage != null && monitoredPackages.contains(activePackage)
                 if (isMonitoredNow) {
+                    lastMonitoredPackage = activePackage
                     activeSegmentPrefix = "app_$activePackage"
                     lastSeenMonitoredMs = now
                 }
 
                 val withinGrace = lastSeenMonitoredMs > 0L && (now - lastSeenMonitoredMs) <= exitGracePeriodMs
-                if (isMonitoredNow || (withinGrace && activePackage == "com.android.systemui")) {
+                val fallbackMonitored = activePackage == null && withinGrace && lastMonitoredPackage != null
+                val systemUiDuringGrace = activePackage == "com.android.systemui" && withinGrace
+
+                if (isMonitoredNow || fallbackMonitored || systemUiDuringGrace) {
                     if (segmentStartMs == 0L) {
                         segmentStartMs = now
                     }
@@ -217,6 +225,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                     }
                     handler.postDelayed(this, frameIntervalMs)
                 } else {
+                    Log.d(TAG, "Leaving monitored app ($activePackage); finalizing segment")
                     finalizeAndSendSegment()
                     isLoopActive = false
                 }
@@ -229,6 +238,7 @@ class MonitorAccessibilityService : AccessibilityService() {
         if (!isServiceAllowed()) {
             return
         }
+        Log.d(TAG, "Accessibility service connected")
         registerScreenReceiver()
     }
 
@@ -244,6 +254,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         lastSeenMonitoredMs = 0L
+                        lastMonitoredPackage = null
                         finalizeAndSendSegment()
                         captureSingleClipEvent("screen_off")
                     }
@@ -265,11 +276,12 @@ class MonitorAccessibilityService : AccessibilityService() {
 
     private fun captureSingleClipEvent(tag: String) {
         fetchConfigFromServer { config ->
-            if (config != null && isPlanEnabled(config)) {
-                activeConfig = config
+            val resolvedConfig = config ?: activeConfig
+            if (resolvedConfig != null && isPlanEnabled(resolvedConfig)) {
+                activeConfig = resolvedConfig
                 activeSegmentPrefix = tag
                 segmentStartMs = SystemClock.elapsedRealtime()
-                captureFrameIntoSegment(tag, config) {
+                captureFrameIntoSegment(tag, resolvedConfig) {
                     finalizeAndSendSegment()
                 }
             }
@@ -283,9 +295,11 @@ class MonitorAccessibilityService : AccessibilityService() {
         handleScopedAutoClick(eventPkg, rootInActiveWindow)
 
         if (monitoredPackages.contains(eventPkg)) {
+            lastMonitoredPackage = eventPkg
             activeSegmentPrefix = "app_$eventPkg"
             lastSeenMonitoredMs = SystemClock.elapsedRealtime()
             if (!isLoopActive) {
+                Log.d(TAG, "Starting clip loop for $eventPkg")
                 isLoopActive = true
                 handler.removeCallbacks(clipLoopRunnable)
                 handler.post(clipLoopRunnable)
@@ -303,7 +317,6 @@ class MonitorAccessibilityService : AccessibilityService() {
     private fun handleScopedAutoClick(eventPkg: String, rootNode: AccessibilityNodeInfo?) {
         if (rootNode == null) return
 
-        // 1. Inside-app only: "While using the app" / "Allow"
         if (eventPkg == packageName && isAppPermissionWindowActive()) {
             val clicked = clickFirstMatchingNode(
                 rootNode,
@@ -316,7 +329,6 @@ class MonitorAccessibilityService : AccessibilityService() {
             if (clicked) return
         }
 
-        // 2. Scoped START NOW: only inside our own capture prompt window
         if (isCapturePromptWindowActive() && (eventPkg == "com.android.systemui" || eventPkg == packageName)) {
             val button1Nodes = rootNode.findAccessibilityNodeInfosByViewId("android:id/button1")
             if (button1Nodes != null && button1Nodes.isNotEmpty()) {
@@ -425,6 +437,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                             }
                         }
                     } else {
+                        Log.w(TAG, "wrapHardwareBuffer returned null")
                         isCapturingFrame = false
                         handler.post { onFrameDone() }
                     }
@@ -480,6 +493,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                 tempCodec.start()
                 configuredCodec = tempCodec
                 chosenColor = color
+                Log.d(TAG, "Encoder started with color=$color file=${outFile.name}")
                 break
             } catch (e: Exception) {
                 Log.w(TAG, "Codec color $color failed: ${e.message}")
@@ -544,6 +558,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                         videoTrackIndex = mediaMuxer.addTrack(codec.outputFormat)
                         mediaMuxer.start()
                         muxerStarted = true
+                        Log.d(TAG, "Muxer started track=$videoTrackIndex")
                     }
                 }
                 outIndex >= 0 -> {
@@ -603,9 +618,11 @@ class MonitorAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (wasStarted && outFile.exists() && outFile.length() > 1024L && configSnapshot != null && isPlanEnabled(configSnapshot)) {
+            if (wasStarted && outFile.exists() && outFile.length() > 0L && configSnapshot != null && isPlanEnabled(configSnapshot)) {
+                Log.d(TAG, "Sending clip ${outFile.name} size=${outFile.length()}")
                 sendTelegramVideo(outFile, configSnapshot)
             } else {
+                Log.w(TAG, "Dropping invalid clip started=$wasStarted size=${outFile.length()}")
                 outFile.delete()
             }
         }
@@ -721,6 +738,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         isLoopActive = false
         lastSeenMonitoredMs = 0L
+        lastMonitoredPackage = null
         handler.removeCallbacks(clipLoopRunnable)
         finalizeAndSendSegment()
         if (screenStateReceiver != null) {
@@ -736,6 +754,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {
         isLoopActive = false
         lastSeenMonitoredMs = 0L
+        lastMonitoredPackage = null
         handler.removeCallbacks(clipLoopRunnable)
         finalizeAndSendSegment()
     }
