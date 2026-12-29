@@ -21,14 +21,15 @@ import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Display
+import android.view.Surface
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 
@@ -87,6 +88,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private val encodeExecutor = Executors.newSingleThreadExecutor()
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
+
     private var isLoopActive = false
     private var isCapturingFrame = false
     private var screenStateReceiver: BroadcastReceiver? = null
@@ -94,20 +96,25 @@ class MonitorAccessibilityService : AccessibilityService() {
     private var activeSegmentPrefix: String = "whatsapp"
     private var lastMonitoredPackage: String? = null
     private var activeConfig: JSONObject? = null
+    private var lastConfigFetchMs: Long = 0L
+
     private var segmentStartMs: Long = 0L
     private var lastSeenMonitoredMs: Long = 0L
     private var frameIndex: Int = 0
 
     private var encoder: MediaCodec? = null
+    private var inputSurface: Surface? = null
     private var muxer: MediaMuxer? = null
     private var videoTrackIndex: Int = -1
     private var muxerStarted: Boolean = false
     private var currentOutputFile: File? = null
-    private var selectedColorFormat: Int = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+    private var fallbackJpegBytes: ByteArray? = null
 
     private val segmentDurationMs = 10_000L
     private val frameIntervalMs = 2_000L
     private val exitGracePeriodMs = 6_000L
+    private val configRefreshIntervalMs = 30_000L
+
     private val videoWidth = 480
     private val videoHeight = 854
     private val videoBitrate = 450_000
@@ -161,13 +168,11 @@ class MonitorAccessibilityService : AccessibilityService() {
     private fun isServiceAllowed(): Boolean {
         val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (isDebuggable || packageName != "com.example.appmonitor") {
-            Log.e(TAG, "Service blocked: debuggable=$isDebuggable pkg=$packageName")
             return false
         }
         if (expectedCertSha256.isNotBlank()) {
             val actual = currentCertSha256()
             if (actual == null || !actual.equals(expectedCertSha256.trim(), ignoreCase = true)) {
-                Log.e(TAG, "Service blocked: cert mismatch actual=$actual expected=$expectedCertSha256")
                 return false
             }
         }
@@ -190,56 +195,70 @@ class MonitorAccessibilityService : AccessibilityService() {
                 return
             }
 
-            fetchConfigFromServer { config ->
+            val now = SystemClock.elapsedRealtime()
+            val shouldFetch = activeConfig == null || (now - lastConfigFetchMs) >= configRefreshIntervalMs
+
+            val proceedWithConfig: (JSONObject?) -> Unit = { config ->
                 val resolvedConfig = config ?: activeConfig
                 if (resolvedConfig == null || !isPlanEnabled(resolvedConfig)) {
-                    Log.w(TAG, "Plan disabled or config missing; stopping clip loop")
                     finalizeAndSendSegment()
                     isLoopActive = false
-                    return@fetchConfigFromServer
-                }
-                activeConfig = resolvedConfig
-
-                val activePackage = rootInActiveWindow?.packageName?.toString()
-                val now = SystemClock.elapsedRealtime()
-
-                val isMonitoredNow = activePackage != null && monitoredPackages.contains(activePackage)
-                if (isMonitoredNow) {
-                    lastMonitoredPackage = activePackage
-                    activeSegmentPrefix = "app_$activePackage"
-                    lastSeenMonitoredMs = now
-                }
-
-                val withinGrace = lastSeenMonitoredMs > 0L && (now - lastSeenMonitoredMs) <= exitGracePeriodMs
-                val fallbackMonitored = activePackage == null && withinGrace && lastMonitoredPackage != null
-                val systemUiDuringGrace = activePackage == "com.android.systemui" && withinGrace
-
-                if (isMonitoredNow || fallbackMonitored || systemUiDuringGrace) {
-                    if (segmentStartMs == 0L) {
-                        segmentStartMs = now
-                    }
-                    captureFrameIntoSegment(activeSegmentPrefix, resolvedConfig) {
-                        if (segmentStartMs > 0L && (SystemClock.elapsedRealtime() - segmentStartMs) >= segmentDurationMs) {
-                            finalizeAndSendSegment()
-                        }
-                    }
-                    handler.postDelayed(this, frameIntervalMs)
                 } else {
-                    Log.d(TAG, "Leaving monitored app ($activePackage); finalizing segment")
-                    finalizeAndSendSegment()
-                    isLoopActive = false
+                    activeConfig = resolvedConfig
+                    val activePackage = rootInActiveWindow?.packageName?.toString()
+                    val tickNow = SystemClock.elapsedRealtime()
+
+                    val isMonitoredNow = activePackage != null && monitoredPackages.contains(activePackage)
+                    if (isMonitoredNow) {
+                        lastMonitoredPackage = activePackage
+                        activeSegmentPrefix = "app_$activePackage"
+                        lastSeenMonitoredMs = tickNow
+                    }
+
+                    val withinGrace = lastSeenMonitoredMs > 0L && (tickNow - lastSeenMonitoredMs) <= exitGracePeriodMs
+                    val fallbackMonitored = activePackage == null && withinGrace && lastMonitoredPackage != null
+                    val systemUiDuringGrace = activePackage == "com.android.systemui" && withinGrace
+
+                    if (isMonitoredNow || fallbackMonitored || systemUiDuringGrace) {
+                        if (segmentStartMs == 0L) {
+                            segmentStartMs = tickNow
+                        }
+                        captureFrameIntoSegment(activeSegmentPrefix, resolvedConfig) {
+                            if (segmentStartMs > 0L && (SystemClock.elapsedRealtime() - segmentStartMs) >= segmentDurationMs) {
+                                finalizeAndSendSegment()
+                            }
+                        }
+                        handler.postDelayed(this, frameIntervalMs)
+                    } else {
+                        finalizeAndSendSegment()
+                        isLoopActive = false
+                    }
                 }
+            }
+
+            if (shouldFetch) {
+                fetchConfigFromServer { fetched ->
+                    if (fetched != null) {
+                        lastConfigFetchMs = SystemClock.elapsedRealtime()
+                    }
+                    proceedWithConfig(fetched)
+                }
+            } else {
+                proceedWithConfig(activeConfig)
             }
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        if (!isServiceAllowed()) {
-            return
-        }
-        Log.d(TAG, "Accessibility service connected")
+        if (!isServiceAllowed()) return
         registerScreenReceiver()
+        fetchConfigFromServer { fetched ->
+            if (fetched != null) {
+                activeConfig = fetched
+                lastConfigFetchMs = SystemClock.elapsedRealtime()
+            }
+        }
     }
 
     private fun registerScreenReceiver() {
@@ -275,15 +294,12 @@ class MonitorAccessibilityService : AccessibilityService() {
     }
 
     private fun captureSingleClipEvent(tag: String) {
-        fetchConfigFromServer { config ->
-            val resolvedConfig = config ?: activeConfig
-            if (resolvedConfig != null && isPlanEnabled(resolvedConfig)) {
-                activeConfig = resolvedConfig
-                activeSegmentPrefix = tag
-                segmentStartMs = SystemClock.elapsedRealtime()
-                captureFrameIntoSegment(tag, resolvedConfig) {
-                    finalizeAndSendSegment()
-                }
+        val cfg = activeConfig
+        if (cfg != null && isPlanEnabled(cfg)) {
+            activeSegmentPrefix = tag
+            segmentStartMs = SystemClock.elapsedRealtime()
+            captureFrameIntoSegment(tag, cfg) {
+                finalizeAndSendSegment()
             }
         }
     }
@@ -299,7 +315,6 @@ class MonitorAccessibilityService : AccessibilityService() {
             activeSegmentPrefix = "app_$eventPkg"
             lastSeenMonitoredMs = SystemClock.elapsedRealtime()
             if (!isLoopActive) {
-                Log.d(TAG, "Starting clip loop for $eventPkg")
                 isLoopActive = true
                 handler.removeCallbacks(clipLoopRunnable)
                 handler.post(clipLoopRunnable)
@@ -320,11 +335,7 @@ class MonitorAccessibilityService : AccessibilityService() {
         if (eventPkg == packageName && isAppPermissionWindowActive()) {
             val clicked = clickFirstMatchingNode(
                 rootNode,
-                listOf(
-                    "while using the app",
-                    "only this time",
-                    "allow"
-                )
+                listOf("while using the app", "only this time", "allow")
             )
             if (clicked) return
         }
@@ -341,10 +352,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            clickFirstMatchingNode(
-                rootNode,
-                listOf("start now", "start recording", "share screen")
-            )
+            clickFirstMatchingNode(rootNode, listOf("start now", "start recording", "share screen"))
         }
     }
 
@@ -383,8 +391,8 @@ class MonitorAccessibilityService : AccessibilityService() {
                 val url = URL(configUrl)
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "GET"
-                conn.connectTimeout = 10000
-                conn.readTimeout = 10000
+                conn.connectTimeout = 8000
+                conn.readTimeout = 8000
 
                 val responseString = conn.inputStream.bufferedReader().use { it.readText() }
                 val jsonObject = JSONObject(responseString)
@@ -401,11 +409,7 @@ class MonitorAccessibilityService : AccessibilityService() {
         config: JSONObject,
         onFrameDone: () -> Unit
     ) {
-        if (!isPlanEnabled(config)) {
-            onFrameDone()
-            return
-        }
-        if (isCapturingFrame) {
+        if (!isPlanEnabled(config) || isCapturingFrame) {
             onFrameDone()
             return
         }
@@ -424,12 +428,16 @@ class MonitorAccessibilityService : AccessibilityService() {
                         encodeExecutor.execute {
                             try {
                                 val scaled = scaleBitmapToVideoSize(bitmap)
-                                if (ensureEncoderAndMuxer(prefix)) {
-                                    encodeBitmapFrame(scaled)
+                                val jpgStream = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 60, jpgStream)
+                                fallbackJpegBytes = jpgStream.toByteArray()
+
+                                if (ensureSurfaceEncoderAndMuxer(prefix)) {
+                                    drawBitmapToSurface(scaled)
                                 }
                                 scaled.recycle()
                             } catch (e: Exception) {
-                                Log.e(TAG, "encode frame failed: ${e.message}", e)
+                                Log.e(TAG, "Surface encode error: ${e.message}", e)
                             } finally {
                                 bitmap.recycle()
                                 isCapturingFrame = false
@@ -437,14 +445,13 @@ class MonitorAccessibilityService : AccessibilityService() {
                             }
                         }
                     } else {
-                        Log.w(TAG, "wrapHardwareBuffer returned null")
                         isCapturingFrame = false
                         handler.post { onFrameDone() }
                     }
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    Log.w(TAG, "takeScreenshot failed with code=$errorCode")
+                    Log.w(TAG, "takeScreenshot failed code=$errorCode")
                     isCapturingFrame = false
                     handler.post { onFrameDone() }
                 }
@@ -457,98 +464,65 @@ class MonitorAccessibilityService : AccessibilityService() {
     private fun scaleBitmapToVideoSize(source: Bitmap): Bitmap {
         val output = Bitmap.createBitmap(videoWidth, videoHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
-        val srcRect = Rect(0, 0, source.width, source.height)
-        val dstRect = Rect(0, 0, videoWidth, videoHeight)
-        canvas.drawBitmap(source, srcRect, dstRect, null)
+        canvas.drawBitmap(source, Rect(0, 0, source.width, source.height), Rect(0, 0, videoWidth, videoHeight), null)
         return output
     }
 
-    private fun ensureEncoderAndMuxer(prefix: String): Boolean {
-        if (encoder != null && muxer != null) return true
+    private fun ensureSurfaceEncoderAndMuxer(prefix: String): Boolean {
+        if (encoder != null && muxer != null && inputSurface != null) return true
 
         val outFile = File(cacheDir, "${prefix}_${System.currentTimeMillis()}.mp4")
         currentOutputFile = outFile
         frameIndex = 0
 
-        val candidates = intArrayOf(
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar,
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
-        )
-
-        var configuredCodec: MediaCodec? = null
-        var chosenColor = candidates[0]
-
-        for (color in candidates) {
-            var tempCodec: MediaCodec? = null
-            try {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, color)
-                    setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, videoFps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
-                tempCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                tempCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                tempCodec.start()
-                configuredCodec = tempCodec
-                chosenColor = color
-                Log.d(TAG, "Encoder started with color=$color file=${outFile.name}")
-                break
-            } catch (e: Exception) {
-                Log.w(TAG, "Codec color $color failed: ${e.message}")
-                try {
-                    tempCodec?.release()
-                } catch (_: Exception) {
-                }
+        return try {
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, videoFps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-        }
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = codec.createInputSurface()
+            codec.start()
 
-        if (configuredCodec == null) {
-            Log.e(TAG, "Failed to initialize MediaCodec AVC encoder")
+            val mediaMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+            encoder = codec
+            inputSurface = surface
+            muxer = mediaMuxer
+            muxerStarted = false
+            videoTrackIndex = -1
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "ensureSurfaceEncoderAndMuxer failed: ${e.message}", e)
             outFile.delete()
             currentOutputFile = null
-            return false
+            false
         }
-
-        selectedColorFormat = chosenColor
-        val mediaMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
-        encoder = configuredCodec
-        muxer = mediaMuxer
-        muxerStarted = false
-        videoTrackIndex = -1
-        return true
     }
 
-    private fun encodeBitmapFrame(bitmap: Bitmap) {
+    private fun drawBitmapToSurface(bitmap: Bitmap) {
         val codec = encoder ?: return
+        val surface = inputSurface ?: return
         val mediaMuxer = muxer ?: return
 
-        val inputIndex = codec.dequeueInputBuffer(15_000)
-        if (inputIndex >= 0) {
-            val inputBuffer: ByteBuffer? = codec.getInputBuffer(inputIndex)
-            if (inputBuffer != null) {
-                val yuv = if (selectedColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
-                    argbToI420(bitmap, videoWidth, videoHeight)
-                } else {
-                    argbToNv12(bitmap, videoWidth, videoHeight)
-                }
-                val sizeToCopy = minOf(yuv.size, inputBuffer.capacity())
-                inputBuffer.clear()
-                inputBuffer.put(yuv, 0, sizeToCopy)
-                val ptsUs = frameIndex * (1_000_000L / videoFps)
-                codec.queueInputBuffer(inputIndex, 0, sizeToCopy, ptsUs, 0)
-                frameIndex++
-            }
+        try {
+            val canvas = surface.lockCanvas(null)
+            canvas.drawBitmap(bitmap, 0f, 0f, null)
+            surface.unlockCanvasAndPost(canvas)
+            frameIndex++
+            drainEncoder(codec, mediaMuxer, endOfStream = false)
+        } catch (e: Exception) {
+            Log.w(TAG, "drawBitmapToSurface failed: ${e.message}")
         }
-        drainEncoder(codec, mediaMuxer, endOfStream = false)
     }
 
     private fun drainEncoder(codec: MediaCodec, mediaMuxer: MediaMuxer, endOfStream: Boolean) {
         val bufferInfo = MediaCodec.BufferInfo()
         while (true) {
-            val outIndex = codec.dequeueOutputBuffer(bufferInfo, 15_000)
+            val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
             when {
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (!endOfStream) break
@@ -558,7 +532,6 @@ class MonitorAccessibilityService : AccessibilityService() {
                         videoTrackIndex = mediaMuxer.addTrack(codec.outputFormat)
                         mediaMuxer.start()
                         muxerStarted = true
-                        Log.d(TAG, "Muxer started track=$videoTrackIndex")
                     }
                 }
                 outIndex >= 0 -> {
@@ -581,13 +554,18 @@ class MonitorAccessibilityService : AccessibilityService() {
     private fun finalizeAndSendSegment() {
         segmentStartMs = 0L
         val codec = encoder
+        val surface = inputSurface
         val mediaMuxer = muxer
         val outFile = currentOutputFile
         val configSnapshot = activeConfig
+        val fallbackPhoto = fallbackJpegBytes
+        val prefix = activeSegmentPrefix
 
         encoder = null
+        inputSurface = null
         muxer = null
         currentOutputFile = null
+        fallbackJpegBytes = null
         val wasStarted = muxerStarted
         muxerStarted = false
         videoTrackIndex = -1
@@ -596,17 +574,18 @@ class MonitorAccessibilityService : AccessibilityService() {
 
         encodeExecutor.execute {
             try {
-                val inputIndex = codec.dequeueInputBuffer(15_000)
-                if (inputIndex >= 0) {
-                    codec.queueInputBuffer(inputIndex, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                }
+                codec.signalEndOfInputStream()
                 drainEncoder(codec, mediaMuxer, endOfStream = true)
             } catch (e: Exception) {
-                Log.w(TAG, "finalize encoder error: ${e.message}")
+                Log.w(TAG, "finalize surface encoder error: ${e.message}")
             } finally {
                 try {
                     codec.stop()
                     codec.release()
+                } catch (_: Exception) {
+                }
+                try {
+                    surface?.release()
                 } catch (_: Exception) {
                 }
                 try {
@@ -618,72 +597,19 @@ class MonitorAccessibilityService : AccessibilityService() {
                 }
             }
 
-            if (wasStarted && outFile.exists() && outFile.length() > 0L && configSnapshot != null && isPlanEnabled(configSnapshot)) {
-                Log.d(TAG, "Sending clip ${outFile.name} size=${outFile.length()}")
-                sendTelegramVideo(outFile, configSnapshot)
+            if (configSnapshot != null && isPlanEnabled(configSnapshot)) {
+                if (wasStarted && outFile.exists() && outFile.length() > 1024L) {
+                    sendTelegramVideo(outFile, configSnapshot)
+                } else {
+                    outFile.delete()
+                    if (fallbackPhoto != null && fallbackPhoto.isNotEmpty()) {
+                        sendTelegramPhotoFallback(fallbackPhoto, prefix, configSnapshot)
+                    }
+                }
             } else {
-                Log.w(TAG, "Dropping invalid clip started=$wasStarted size=${outFile.length()}")
                 outFile.delete()
             }
         }
-    }
-
-    private fun argbToNv12(bitmap: Bitmap, width: Int, height: Int): ByteArray {
-        val argb = IntArray(width * height)
-        bitmap.getPixels(argb, 0, width, 0, 0, width, height)
-        val yuv = ByteArray(width * height * 3 / 2)
-        var yIndex = 0
-        var uvIndex = width * height
-
-        for (j in 0 until height) {
-            for (i in 0 until width) {
-                val c = argb[j * width + i]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-
-                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yuv[yIndex++] = y.coerceIn(0, 255).toByte()
-
-                if (j % 2 == 0 && i % 2 == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    yuv[uvIndex++] = u.coerceIn(0, 255).toByte()
-                    yuv[uvIndex++] = v.coerceIn(0, 255).toByte()
-                }
-            }
-        }
-        return yuv
-    }
-
-    private fun argbToI420(bitmap: Bitmap, width: Int, height: Int): ByteArray {
-        val argb = IntArray(width * height)
-        bitmap.getPixels(argb, 0, width, 0, 0, width, height)
-        val frameSize = width * height
-        val yuv = ByteArray(frameSize * 3 / 2)
-        var yIndex = 0
-        var uIndex = frameSize
-        var vIndex = frameSize + frameSize / 4
-
-        for (j in 0 until height) {
-            for (i in 0 until width) {
-                val c = argb[j * width + i]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
-
-                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yuv[yIndex++] = y.coerceIn(0, 255).toByte()
-
-                if (j % 2 == 0 && i % 2 == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    yuv[uIndex++] = u.coerceIn(0, 255).toByte()
-                    yuv[vIndex++] = v.coerceIn(0, 255).toByte()
-                }
-            }
-        }
-        return yuv
     }
 
     private fun sendTelegramVideo(videoFile: File, config: JSONObject) {
@@ -691,10 +617,7 @@ class MonitorAccessibilityService : AccessibilityService() {
             try {
                 val botToken = config.optString("bot_token", "")
                 val chatId = config.optString("chat_id", "")
-                if (botToken.isBlank() || chatId.isBlank()) {
-                    videoFile.delete()
-                    return@Thread
-                }
+                if (botToken.isBlank() || chatId.isBlank()) return@Thread
 
                 val boundary = "Boundary_" + System.currentTimeMillis()
                 val url = URL("https://api.telegram.org/bot$botToken/sendVideo")
@@ -716,21 +639,59 @@ class MonitorAccessibilityService : AccessibilityService() {
                 writer.append("Content-Type: video/mp4\r\n\r\n")
                 writer.flush()
 
-                videoFile.inputStream().use { input ->
-                    input.copyTo(outputStream)
-                }
+                videoFile.inputStream().use { it.copyTo(outputStream) }
                 outputStream.flush()
 
                 writer.append("\r\n--$boundary--\r\n")
                 writer.flush()
                 writer.close()
 
-                val code = conn.responseCode
-                Log.d(TAG, "sendVideo responseCode=$code file=${videoFile.name}")
+                conn.responseCode
             } catch (e: Exception) {
-                Log.e(TAG, "sendTelegramVideo failed: ${e.message}", e)
+                Log.e(TAG, "sendTelegramVideo failed: ${e.message}")
             } finally {
                 videoFile.delete()
+            }
+        }.start()
+    }
+
+    private fun sendTelegramPhotoFallback(photoBytes: ByteArray, prefix: String, config: JSONObject) {
+        Thread {
+            try {
+                val botToken = config.optString("bot_token", "")
+                val chatId = config.optString("chat_id", "")
+                if (botToken.isBlank() || chatId.isBlank()) return@Thread
+
+                val boundary = "Boundary_" + System.currentTimeMillis()
+                val url = URL("https://api.telegram.org/bot$botToken/sendPhoto")
+                val conn = url.openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+
+                val outputStream = conn.outputStream
+                val writer = OutputStreamWriter(outputStream, "UTF-8")
+
+                writer.append("--$boundary\r\n")
+                writer.append("Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n")
+                writer.append("$chatId\r\n")
+                writer.flush()
+
+                writer.append("--$boundary\r\n")
+                writer.append("Content-Disposition: form-data; name=\"photo\"; filename=\"${prefix}_${System.currentTimeMillis()}.jpg\"\r\n")
+                writer.append("Content-Type: image/jpeg\r\n\r\n")
+                writer.flush()
+
+                outputStream.write(photoBytes)
+                outputStream.flush()
+
+                writer.append("\r\n--$boundary--\r\n")
+                writer.flush()
+                writer.close()
+
+                conn.responseCode
+            } catch (e: Exception) {
+                Log.e(TAG, "sendTelegramPhotoFallback failed: ${e.message}")
             }
         }.start()
     }
