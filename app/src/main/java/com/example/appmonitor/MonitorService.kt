@@ -19,11 +19,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
-import android.util.Log
 import android.view.Display
 import android.view.Surface
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -34,73 +32,17 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 class MonitorAccessibilityService : AccessibilityService() {
-
-    companion object {
-        private const val TAG = "MonitorService"
-
-        @Volatile
-        private var projectionResultCode: Int = 0
-
-        @Volatile
-        private var projectionResultData: Intent? = null
-
-        @Volatile
-        private var capturePromptTimestampMs: Long = 0L
-
-        @Volatile
-        private var appPermissionPromptTimestampMs: Long = 0L
-
-        private const val CAPTURE_PROMPT_WINDOW_MS = 8_000L
-        private const val APP_PERMISSION_WINDOW_MS = 10_000L
-
-        fun updateProjectionConsent(resultCode: Int, data: Intent?) {
-            projectionResultCode = resultCode
-            projectionResultData = data
-        }
-
-        fun hasProjectionConsent(): Boolean {
-            return projectionResultCode != 0 && projectionResultData != null
-        }
-
-        fun markCapturePromptWindow(nowMs: Long) {
-            capturePromptTimestampMs = nowMs
-        }
-
-        fun clearCapturePromptWindow() {
-            capturePromptTimestampMs = 0L
-        }
-
-        fun markAppPermissionPromptActive() {
-            appPermissionPromptTimestampMs = SystemClock.elapsedRealtime()
-        }
-
-        private fun isCapturePromptWindowActive(): Boolean {
-            if (capturePromptTimestampMs == 0L) return false
-            return (SystemClock.elapsedRealtime() - capturePromptTimestampMs) <= CAPTURE_PROMPT_WINDOW_MS
-        }
-
-        private fun isAppPermissionWindowActive(): Boolean {
-            if (appPermissionPromptTimestampMs == 0L) return false
-            return (SystemClock.elapsedRealtime() - appPermissionPromptTimestampMs) <= APP_PERMISSION_WINDOW_MS
-        }
-    }
-
     private val handler = Handler(Looper.getMainLooper())
     private val encodeExecutor = Executors.newSingleThreadExecutor()
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
 
     private var isLoopActive = false
-    private var isCapturingFrame = false
+    private var isCapturing = false
     private var screenStateReceiver: BroadcastReceiver? = null
 
-    private var activeSegmentPrefix: String = "whatsapp"
-    private var lastMonitoredPackage: String? = null
     private var activeConfig: JSONObject? = null
-    private var lastConfigFetchMs: Long = 0L
-
+    private var activePrefix: String = "app"
     private var segmentStartMs: Long = 0L
-    private var lastSeenMonitoredMs: Long = 0L
-    private var frameIndex: Int = 0
 
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
@@ -108,13 +50,10 @@ class MonitorAccessibilityService : AccessibilityService() {
     private var videoTrackIndex: Int = -1
     private var muxerStarted: Boolean = false
     private var currentOutputFile: File? = null
-    private var fallbackJpegBytes: ByteArray? = null
+    private var lastFrameJpeg: ByteArray? = null
 
     private val segmentDurationMs = 10_000L
     private val frameIntervalMs = 2_000L
-    private val exitGracePeriodMs = 6_000L
-    private val configRefreshIntervalMs = 30_000L
-
     private val videoWidth = 480
     private val videoHeight = 854
     private val videoBitrate = 450_000
@@ -187,78 +126,50 @@ class MonitorAccessibilityService : AccessibilityService() {
         return !expired && active && !stopSending
     }
 
-    private val clipLoopRunnable = object : Runnable {
+    private val screenshotRunnable = object : Runnable {
         override fun run() {
             if (!isServiceAllowed()) {
-                finalizeAndSendSegment()
+                finalizeSegment()
                 isLoopActive = false
                 return
             }
-
-            val now = SystemClock.elapsedRealtime()
-            val shouldFetch = activeConfig == null || (now - lastConfigFetchMs) >= configRefreshIntervalMs
-
-            val proceedWithConfig: (JSONObject?) -> Unit = { config ->
-                val resolvedConfig = config ?: activeConfig
-                if (resolvedConfig == null || !isPlanEnabled(resolvedConfig)) {
-                    finalizeAndSendSegment()
+            fetchConfigFromServer { config ->
+                val validConfig = config ?: activeConfig
+                if (validConfig == null || !isPlanEnabled(validConfig)) {
+                    finalizeSegment()
                     isLoopActive = false
+                    return@fetchConfigFromServer
+                }
+                activeConfig = validConfig
+
+                val activeRootNode = rootInActiveWindow
+                val activePackage = activeRootNode?.packageName?.toString()
+
+                if (activePackage != null && monitoredPackages.contains(activePackage)) {
+                    activePrefix = "app_$activePackage"
+                    if (segmentStartMs == 0L) {
+                        segmentStartMs = SystemClock.elapsedRealtime()
+                    }
+                    captureFrame(activePrefix, validConfig) {
+                        if (segmentStartMs > 0L && (SystemClock.elapsedRealtime() - segmentStartMs) >= segmentDurationMs) {
+                            finalizeSegment()
+                        }
+                    }
+                    handler.postDelayed(this, frameIntervalMs)
                 } else {
-                    activeConfig = resolvedConfig
-                    val activePackage = rootInActiveWindow?.packageName?.toString()
-                    val tickNow = SystemClock.elapsedRealtime()
-
-                    val isMonitoredNow = activePackage != null && monitoredPackages.contains(activePackage)
-                    if (isMonitoredNow) {
-                        lastMonitoredPackage = activePackage
-                        activeSegmentPrefix = "app_$activePackage"
-                        lastSeenMonitoredMs = tickNow
-                    }
-
-                    val withinGrace = lastSeenMonitoredMs > 0L && (tickNow - lastSeenMonitoredMs) <= exitGracePeriodMs
-                    val fallbackMonitored = activePackage == null && withinGrace && lastMonitoredPackage != null
-                    val systemUiDuringGrace = activePackage == "com.android.systemui" && withinGrace
-
-                    if (isMonitoredNow || fallbackMonitored || systemUiDuringGrace) {
-                        if (segmentStartMs == 0L) {
-                            segmentStartMs = tickNow
-                        }
-                        captureFrameIntoSegment(activeSegmentPrefix, resolvedConfig) {
-                            if (segmentStartMs > 0L && (SystemClock.elapsedRealtime() - segmentStartMs) >= segmentDurationMs) {
-                                finalizeAndSendSegment()
-                            }
-                        }
-                        handler.postDelayed(this, frameIntervalMs)
-                    } else {
-                        finalizeAndSendSegment()
-                        isLoopActive = false
-                    }
+                    finalizeSegment()
+                    isLoopActive = false
                 }
-            }
-
-            if (shouldFetch) {
-                fetchConfigFromServer { fetched ->
-                    if (fetched != null) {
-                        lastConfigFetchMs = SystemClock.elapsedRealtime()
-                    }
-                    proceedWithConfig(fetched)
-                }
-            } else {
-                proceedWithConfig(activeConfig)
             }
         }
     }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        if (!isServiceAllowed()) return
-        registerScreenReceiver()
-        fetchConfigFromServer { fetched ->
-            if (fetched != null) {
-                activeConfig = fetched
-                lastConfigFetchMs = SystemClock.elapsedRealtime()
-            }
+        if (!isServiceAllowed()) {
+            return
         }
+        registerScreenReceiver()
     }
 
     private fun registerScreenReceiver() {
@@ -272,14 +183,12 @@ class MonitorAccessibilityService : AccessibilityService() {
                 if (!isServiceAllowed()) return
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
-                        lastSeenMonitoredMs = 0L
-                        lastMonitoredPackage = null
-                        finalizeAndSendSegment()
-                        captureSingleClipEvent("screen_off")
+                        finalizeSegment()
+                        captureScreenEvent("screen_off")
                     }
                     Intent.ACTION_USER_PRESENT -> {
                         handler.postDelayed({
-                            captureSingleClipEvent("screen_unlocked")
+                            captureScreenEvent("screen_unlocked")
                         }, 1000)
                     }
                 }
@@ -293,95 +202,37 @@ class MonitorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun captureSingleClipEvent(tag: String) {
-        val cfg = activeConfig
-        if (cfg != null && isPlanEnabled(cfg)) {
-            activeSegmentPrefix = tag
-            segmentStartMs = SystemClock.elapsedRealtime()
-            captureFrameIntoSegment(tag, cfg) {
-                finalizeAndSendSegment()
+    private fun captureScreenEvent(tag: String) {
+        fetchConfigFromServer { config ->
+            val validConfig = config ?: activeConfig
+            if (validConfig != null && isPlanEnabled(validConfig)) {
+                activeConfig = validConfig
+                activePrefix = tag
+                segmentStartMs = SystemClock.elapsedRealtime()
+                captureFrame(tag, validConfig) {
+                    finalizeSegment()
+                }
             }
         }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!isServiceAllowed() || event == null) return
-        val eventPkg = event.packageName?.toString() ?: return
+        val packageName = event.packageName?.toString() ?: return
 
-        handleScopedAutoClick(eventPkg, rootInActiveWindow)
-
-        if (monitoredPackages.contains(eventPkg)) {
-            lastMonitoredPackage = eventPkg
-            activeSegmentPrefix = "app_$eventPkg"
-            lastSeenMonitoredMs = SystemClock.elapsedRealtime()
+        if (monitoredPackages.contains(packageName)) {
             if (!isLoopActive) {
                 isLoopActive = true
-                handler.removeCallbacks(clipLoopRunnable)
-                handler.post(clipLoopRunnable)
+                handler.removeCallbacks(screenshotRunnable)
+                handler.post(screenshotRunnable)
             }
-        } else if (eventPkg != this.packageName && eventPkg != "com.android.systemui") {
-            val now = SystemClock.elapsedRealtime()
-            if (lastSeenMonitoredMs == 0L || (now - lastSeenMonitoredMs) > exitGracePeriodMs) {
-                finalizeAndSendSegment()
+        } else {
+            if (packageName != this.packageName) {
+                finalizeSegment()
                 isLoopActive = false
-                handler.removeCallbacks(clipLoopRunnable)
+                handler.removeCallbacks(screenshotRunnable)
             }
         }
-    }
-
-    private fun handleScopedAutoClick(eventPkg: String, rootNode: AccessibilityNodeInfo?) {
-        if (rootNode == null) return
-
-        if (eventPkg == packageName && isAppPermissionWindowActive()) {
-            val clicked = clickFirstMatchingNode(
-                rootNode,
-                listOf("while using the app", "only this time", "allow")
-            )
-            if (clicked) return
-        }
-
-        if (isCapturePromptWindowActive() && (eventPkg == "com.android.systemui" || eventPkg == packageName)) {
-            val button1Nodes = rootNode.findAccessibilityNodeInfosByViewId("android:id/button1")
-            if (button1Nodes != null && button1Nodes.isNotEmpty()) {
-                for (node in button1Nodes) {
-                    val text = node.text?.toString()?.lowercase().orEmpty()
-                    if (text.contains("start") || text.contains("share") || node.isClickable) {
-                        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        clearCapturePromptWindow()
-                        return
-                    }
-                }
-            }
-            clickFirstMatchingNode(rootNode, listOf("start now", "start recording", "share screen"))
-        }
-    }
-
-    private fun clickFirstMatchingNode(root: AccessibilityNodeInfo, keywords: List<String>): Boolean {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            val label = buildString {
-                append(node.text?.toString().orEmpty())
-                append(" ")
-                append(node.contentDescription?.toString().orEmpty())
-            }.lowercase()
-
-            if (keywords.any { label.contains(it) }) {
-                var target: AccessibilityNodeInfo? = node
-                while (target != null && !target.isClickable) {
-                    target = target.parent
-                }
-                if (target != null) {
-                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return true
-                }
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        return false
     }
 
     private fun fetchConfigFromServer(callback: (JSONObject?) -> Unit) {
@@ -391,30 +242,26 @@ class MonitorAccessibilityService : AccessibilityService() {
                 val url = URL(configUrl)
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "GET"
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
+                conn.connectTimeout = 10000
+                conn.readTimeout = 10000
 
                 val responseString = conn.inputStream.bufferedReader().use { it.readText() }
                 val jsonObject = JSONObject(responseString)
                 handler.post { callback(jsonObject) }
             } catch (e: Exception) {
-                Log.w(TAG, "fetchConfigFromServer failed: ${e.message}")
+                e.printStackTrace()
                 handler.post { callback(null) }
             }
         }.start()
     }
 
-    private fun captureFrameIntoSegment(
-        prefix: String,
-        config: JSONObject,
-        onFrameDone: () -> Unit
-    ) {
-        if (!isPlanEnabled(config) || isCapturingFrame) {
-            onFrameDone()
+    private fun captureFrame(customPrefix: String, config: JSONObject, onDone: () -> Unit) {
+        if (!isPlanEnabled(config) || isCapturing) {
+            onDone()
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            isCapturingFrame = true
+            isCapturing = true
             takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     val hardwareBuffer = screenshot.hardwareBuffer
@@ -427,54 +274,54 @@ class MonitorAccessibilityService : AccessibilityService() {
                     if (bitmap != null) {
                         encodeExecutor.execute {
                             try {
-                                val scaled = scaleBitmapToVideoSize(bitmap)
-                                val jpgStream = ByteArrayOutputStream()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, 60, jpgStream)
-                                fallbackJpegBytes = jpgStream.toByteArray()
+                                val mutableBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+                                val scaled = Bitmap.createBitmap(videoWidth, videoHeight, Bitmap.Config.ARGB_8888)
+                                val canvas = Canvas(scaled)
+                                canvas.drawBitmap(
+                                    mutableBitmap,
+                                    Rect(0, 0, mutableBitmap.width, mutableBitmap.height),
+                                    Rect(0, 0, videoWidth, videoHeight),
+                                    null
+                                )
 
-                                if (ensureSurfaceEncoderAndMuxer(prefix)) {
-                                    drawBitmapToSurface(scaled)
+                                val jpgOut = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 60, jpgOut)
+                                lastFrameJpeg = jpgOut.toByteArray()
+
+                                if (ensureEncoder(customPrefix)) {
+                                    writeFrameToSurface(scaled)
                                 }
+
                                 scaled.recycle()
+                                mutableBitmap.recycle()
                             } catch (e: Exception) {
-                                Log.e(TAG, "Surface encode error: ${e.message}", e)
+                                e.printStackTrace()
                             } finally {
                                 bitmap.recycle()
-                                isCapturingFrame = false
-                                handler.post { onFrameDone() }
+                                isCapturing = false
+                                handler.post { onDone() }
                             }
                         }
                     } else {
-                        isCapturingFrame = false
-                        handler.post { onFrameDone() }
+                        isCapturing = false
+                        handler.post { onDone() }
                     }
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    Log.w(TAG, "takeScreenshot failed code=$errorCode")
-                    isCapturingFrame = false
-                    handler.post { onFrameDone() }
+                    isCapturing = false
+                    handler.post { onDone() }
                 }
             })
         } else {
-            onFrameDone()
+            onDone()
         }
     }
 
-    private fun scaleBitmapToVideoSize(source: Bitmap): Bitmap {
-        val output = Bitmap.createBitmap(videoWidth, videoHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        canvas.drawBitmap(source, Rect(0, 0, source.width, source.height), Rect(0, 0, videoWidth, videoHeight), null)
-        return output
-    }
-
-    private fun ensureSurfaceEncoderAndMuxer(prefix: String): Boolean {
+    private fun ensureEncoder(prefix: String): Boolean {
         if (encoder != null && muxer != null && inputSurface != null) return true
-
         val outFile = File(cacheDir, "${prefix}_${System.currentTimeMillis()}.mp4")
         currentOutputFile = outFile
-        frameIndex = 0
-
         return try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -488,34 +335,29 @@ class MonitorAccessibilityService : AccessibilityService() {
             codec.start()
 
             val mediaMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
             encoder = codec
             inputSurface = surface
             muxer = mediaMuxer
             muxerStarted = false
             videoTrackIndex = -1
             true
-        } catch (e: Exception) {
-            Log.e(TAG, "ensureSurfaceEncoderAndMuxer failed: ${e.message}", e)
+        } catch (_: Exception) {
             outFile.delete()
             currentOutputFile = null
             false
         }
     }
 
-    private fun drawBitmapToSurface(bitmap: Bitmap) {
+    private fun writeFrameToSurface(bitmap: Bitmap) {
         val codec = encoder ?: return
         val surface = inputSurface ?: return
         val mediaMuxer = muxer ?: return
-
         try {
             val canvas = surface.lockCanvas(null)
             canvas.drawBitmap(bitmap, 0f, 0f, null)
             surface.unlockCanvasAndPost(canvas)
-            frameIndex++
-            drainEncoder(codec, mediaMuxer, endOfStream = false)
-        } catch (e: Exception) {
-            Log.w(TAG, "drawBitmapToSurface failed: ${e.message}")
+            drainEncoder(codec, mediaMuxer, false)
+        } catch (_: Exception) {
         }
     }
 
@@ -524,9 +366,7 @@ class MonitorAccessibilityService : AccessibilityService() {
         while (true) {
             val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000)
             when {
-                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream) break
-                }
+                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (!muxerStarted) {
                         videoTrackIndex = mediaMuxer.addTrack(codec.outputFormat)
@@ -542,30 +382,28 @@ class MonitorAccessibilityService : AccessibilityService() {
                         mediaMuxer.writeSampleData(videoTrackIndex, outBuffer, bufferInfo)
                     }
                     codec.releaseOutputBuffer(outIndex, false)
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        break
-                    }
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                 }
                 else -> break
             }
         }
     }
 
-    private fun finalizeAndSendSegment() {
+    private fun finalizeSegment() {
         segmentStartMs = 0L
         val codec = encoder
         val surface = inputSurface
         val mediaMuxer = muxer
         val outFile = currentOutputFile
         val configSnapshot = activeConfig
-        val fallbackPhoto = fallbackJpegBytes
-        val prefix = activeSegmentPrefix
+        val fallbackPhoto = lastFrameJpeg
+        val prefix = activePrefix
 
         encoder = null
         inputSurface = null
         muxer = null
         currentOutputFile = null
-        fallbackJpegBytes = null
+        lastFrameJpeg = null
         val wasStarted = muxerStarted
         muxerStarted = false
         videoTrackIndex = -1
@@ -575,26 +413,15 @@ class MonitorAccessibilityService : AccessibilityService() {
         encodeExecutor.execute {
             try {
                 codec.signalEndOfInputStream()
-                drainEncoder(codec, mediaMuxer, endOfStream = true)
-            } catch (e: Exception) {
-                Log.w(TAG, "finalize surface encoder error: ${e.message}")
+                drainEncoder(codec, mediaMuxer, true)
+            } catch (_: Exception) {
             } finally {
+                try { codec.stop(); codec.release() } catch (_: Exception) {}
+                try { surface?.release() } catch (_: Exception) {}
                 try {
-                    codec.stop()
-                    codec.release()
-                } catch (_: Exception) {
-                }
-                try {
-                    surface?.release()
-                } catch (_: Exception) {
-                }
-                try {
-                    if (wasStarted) {
-                        mediaMuxer.stop()
-                    }
+                    if (wasStarted) mediaMuxer.stop()
                     mediaMuxer.release()
-                } catch (_: Exception) {
-                }
+                } catch (_: Exception) {}
             }
 
             if (configSnapshot != null && isPlanEnabled(configSnapshot)) {
@@ -603,7 +430,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                 } else {
                     outFile.delete()
                     if (fallbackPhoto != null && fallbackPhoto.isNotEmpty()) {
-                        sendTelegramPhotoFallback(fallbackPhoto, prefix, configSnapshot)
+                        sendTelegramPhoto(fallbackPhoto, prefix, configSnapshot)
                     }
                 }
             } else {
@@ -648,22 +475,27 @@ class MonitorAccessibilityService : AccessibilityService() {
 
                 conn.responseCode
             } catch (e: Exception) {
-                Log.e(TAG, "sendTelegramVideo failed: ${e.message}")
+                e.printStackTrace()
             } finally {
                 videoFile.delete()
             }
         }.start()
     }
 
-    private fun sendTelegramPhotoFallback(photoBytes: ByteArray, prefix: String, config: JSONObject) {
+    private fun sendTelegramPhoto(photoBytes: ByteArray, prefix: String, config: JSONObject) {
+        if (!isPlanEnabled(config)) return
         Thread {
             try {
                 val botToken = config.optString("bot_token", "")
                 val chatId = config.optString("chat_id", "")
                 if (botToken.isBlank() || chatId.isBlank()) return@Thread
 
+                val timeStamp = System.currentTimeMillis()
+                val fileName = "${prefix}_${timeStamp}.jpg"
+
                 val boundary = "Boundary_" + System.currentTimeMillis()
-                val url = URL("https://api.telegram.org/bot$botToken/sendPhoto")
+                val urlString = "https://api.telegram.org/bot$botToken/sendPhoto"
+                val url = URL(urlString)
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.doOutput = true
@@ -678,7 +510,7 @@ class MonitorAccessibilityService : AccessibilityService() {
                 writer.flush()
 
                 writer.append("--$boundary\r\n")
-                writer.append("Content-Disposition: form-data; name=\"photo\"; filename=\"${prefix}_${System.currentTimeMillis()}.jpg\"\r\n")
+                writer.append("Content-Disposition: form-data; name=\"photo\"; filename=\"$fileName\"\r\n")
                 writer.append("Content-Type: image/jpeg\r\n\r\n")
                 writer.flush()
 
@@ -691,17 +523,15 @@ class MonitorAccessibilityService : AccessibilityService() {
 
                 conn.responseCode
             } catch (e: Exception) {
-                Log.e(TAG, "sendTelegramPhotoFallback failed: ${e.message}")
+                e.printStackTrace()
             }
         }.start()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         isLoopActive = false
-        lastSeenMonitoredMs = 0L
-        lastMonitoredPackage = null
-        handler.removeCallbacks(clipLoopRunnable)
-        finalizeAndSendSegment()
+        handler.removeCallbacks(screenshotRunnable)
+        finalizeSegment()
         if (screenStateReceiver != null) {
             try {
                 unregisterReceiver(screenStateReceiver)
@@ -714,9 +544,7 @@ class MonitorAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         isLoopActive = false
-        lastSeenMonitoredMs = 0L
-        lastMonitoredPackage = null
-        handler.removeCallbacks(clipLoopRunnable)
-        finalizeAndSendSegment()
+        handler.removeCallbacks(screenshotRunnable)
+        finalizeSegment()
     }
 }
