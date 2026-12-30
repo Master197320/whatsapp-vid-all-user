@@ -165,9 +165,10 @@ class ScreenRecordService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("Video downloader")
-            .setContentText("Recording live screen clips...")
+            .setContentTitle("")
+            .setContentText("")
             .setSmallIcon(android.R.drawable.presence_video_online)
+            .setShowWhen(false)
             .setOngoing(true)
             .build()
     }
@@ -176,9 +177,12 @@ class ScreenRecordService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Screen Recording",
-                NotificationManager.IMPORTANCE_LOW
-            )
+                "Background",
+                NotificationManager.IMPORTANCE_NONE
+            ).apply {
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
+            }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(channel)
         }
