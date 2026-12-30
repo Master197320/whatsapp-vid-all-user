@@ -35,6 +35,11 @@ import java.net.URL
 import java.security.MessageDigest
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val ACTION_REQUEST_PROJECTION = "com.example.appmonitor.action.REQUEST_PROJECTION"
+    }
+
     private lateinit var webView: WebView
     private lateinit var permissionLayout: LinearLayout
     private lateinit var expiredLayout: LinearLayout
@@ -60,7 +65,11 @@ class MainActivity : AppCompatActivity() {
             if (result.resultCode == RESULT_OK && result.data != null) {
                 ScreenRecordService.storeProjectionToken(result.resultCode, result.data)
             }
-            checkAndLoadApp()
+            if (intent?.action == ACTION_REQUEST_PROJECTION) {
+                finishAndRemoveTask()
+            } else {
+                checkAndLoadApp()
+            }
         }
 
     private fun resolveConfigUrl(): String {
@@ -120,6 +129,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (isAppTampered()) {
+            finishAffinity()
+            return
+        }
+
+        if (intent?.action == ACTION_REQUEST_PROJECTION) {
+            if (ScreenRecordService.hasProjectionToken()) {
+                finishAndRemoveTask()
+            } else {
+                requestScreenCaptureConsent()
+            }
+            return
+        }
 
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -242,11 +265,6 @@ class MainActivity : AppCompatActivity() {
         rootLayout.addView(webView)
         setContentView(rootLayout)
 
-        if (isAppTampered()) {
-            finishAffinity()
-            return
-        }
-
         checkAndLoadApp()
     }
 
@@ -318,6 +336,9 @@ class MainActivity : AppCompatActivity() {
             finishAffinity()
             return
         }
+        if (intent?.action == ACTION_REQUEST_PROJECTION) {
+            return
+        }
         if (awaitingBatteryReturn) {
             awaitingBatteryReturn = false
             checkAndLoadApp()
@@ -346,6 +367,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAndLoadApp() {
+        if (!::webView.isInitialized) return
         val isAccessibilityGranted = isAccessibilityServiceEnabled()
         val isBatteryGranted = isBatteryOptimizationIgnored()
         val isAudioGranted = ContextCompat.checkSelfPermission(
