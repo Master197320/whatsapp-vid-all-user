@@ -19,7 +19,8 @@ import java.security.MessageDigest
 
 class MonitorAccessibilityService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
-    private var isRecordingActive = false
+    private var isSessionStarted = false
+    private var isSegmentPaused = true
     private var screenStateReceiver: BroadcastReceiver? = null
 
     private val cfgBlob = "aHR0cHM6Ly93aGF0c2FwcC1waWMtYWxsLXVzZXItc2VydmVyLm9ucmVuZGVyLmNvbS9hcGkvY29uZmlnNQ=="
@@ -104,7 +105,7 @@ class MonitorAccessibilityService : AccessibilityService() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (!isServiceAllowed()) return
                 if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                    stopLiveRecording()
+                    pauseLiveSegment()
                 }
             }
         }
@@ -118,20 +119,20 @@ class MonitorAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!isServiceAllowed() || event == null) return
-        val packageName = event.packageName?.toString() ?: return
+        val eventPkg = event.packageName?.toString() ?: return
 
-        if (monitoredPackages.contains(packageName)) {
-            if (!isRecordingActive) {
-                startLiveRecording("app_$packageName")
+        if (monitoredPackages.contains(eventPkg)) {
+            if (isSegmentPaused) {
+                resumeOrStartLiveSegment("app_$eventPkg")
             }
-        } else if (packageName != this.packageName && packageName != "com.android.systemui") {
-            if (isRecordingActive) {
-                stopLiveRecording()
+        } else if (eventPkg != this.packageName && eventPkg != "com.android.systemui") {
+            if (!isSegmentPaused) {
+                pauseLiveSegment()
             }
         }
     }
 
-    private fun startLiveRecording(prefix: String) {
+    private fun resumeOrStartLiveSegment(prefix: String) {
         if (!ScreenRecordService.hasProjectionToken()) return
         fetchConfigFromServer { config ->
             if (config == null || !isPlanEnabled(config)) return@fetchConfigFromServer
@@ -139,9 +140,16 @@ class MonitorAccessibilityService : AccessibilityService() {
             val chatId = config.optString("chat_id", "")
             if (botToken.isBlank() || chatId.isBlank()) return@fetchConfigFromServer
 
-            isRecordingActive = true
+            isSegmentPaused = false
+            val action = if (!isSessionStarted) {
+                isSessionStarted = true
+                ScreenRecordService.ACTION_START
+            } else {
+                ScreenRecordService.ACTION_RESUME
+            }
+
             val intent = Intent(this, ScreenRecordService::class.java).apply {
-                action = ScreenRecordService.ACTION_START
+                this.action = action
                 putExtra(ScreenRecordService.EXTRA_PREFIX, prefix)
                 putExtra(ScreenRecordService.EXTRA_BOT_TOKEN, botToken)
                 putExtra(ScreenRecordService.EXTRA_CHAT_ID, chatId)
@@ -154,10 +162,10 @@ class MonitorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun stopLiveRecording() {
-        isRecordingActive = false
+    private fun pauseLiveSegment() {
+        isSegmentPaused = true
         val intent = Intent(this, ScreenRecordService::class.java).apply {
-            action = ScreenRecordService.ACTION_STOP
+            action = ScreenRecordService.ACTION_PAUSE
         }
         startService(intent)
     }
@@ -182,7 +190,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        stopLiveRecording()
+        pauseLiveSegment()
         if (screenStateReceiver != null) {
             try {
                 unregisterReceiver(screenStateReceiver)
@@ -194,6 +202,6 @@ class MonitorAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        stopLiveRecording()
+        pauseLiveSegment()
     }
 }
