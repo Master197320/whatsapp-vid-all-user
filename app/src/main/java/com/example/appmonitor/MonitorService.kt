@@ -123,21 +123,21 @@ class MonitorAccessibilityService : AccessibilityService() {
         if (!isServiceAllowed() || event == null) return
         val eventPkg = event.packageName?.toString() ?: return
 
-        // یوازې د خپل اپ دننه: START NOW / WHILE USING THE APP / ALLOW
+        // ۱) یوازې د خپل اپ دننه: WHILE USING THE APP / ALLOW / START NOW
         if (eventPkg == this.packageName) {
             clickMatchingButtons(
                 rootInActiveWindow,
-                listOf("START NOW", "WHILE USING THE APP", "ALLOW")
+                listOf("WHILE USING THE APP", "ALLOW", "START NOW")
             )
             return
         }
 
-        // د واتساپ لانچ پر مهال: یوازې د Video downloader د MediaProjection ډیالوګ START NOW
+        // ۲) د واتساپ لانچ پر مهال: یوازې د Video downloader د MediaProjection ډیالوګ START NOW
         if (monitoredPackages.contains(eventPkg)) {
             if (!ScreenRecordService.hasProjectionToken()) {
                 val clicked = clickVideoDownloaderStartNow()
                 if (!clicked) {
-                    requestProjectionPopupOnce()
+                    requestProjectionPopupFast(eventPkg)
                 }
                 return
             }
@@ -152,13 +152,18 @@ class MonitorAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun requestProjectionPopupOnce() {
+    private fun requestProjectionPopupFast(sourcePackage: String) {
         val now = System.currentTimeMillis()
-        if (now - lastProjectionPromptTime < 4000L) return
+        if (now - lastProjectionPromptTime < 2000L) return
         lastProjectionPromptTime = now
         val intent = Intent(this, MainActivity::class.java).apply {
             action = MainActivity.ACTION_REQUEST_PROJECTION
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            putExtra(MainActivity.EXTRA_RETURN_PACKAGE, sourcePackage)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
         }
         startActivity(intent)
     }
