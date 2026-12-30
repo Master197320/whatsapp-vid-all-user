@@ -18,7 +18,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.view.WindowManager
-import org.json.JSONObject
 import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -28,7 +27,10 @@ class ScreenRecordService : Service() {
 
     companion object {
         const val ACTION_START = "com.example.appmonitor.action.START_RECORDING"
+        const val ACTION_PAUSE = "com.example.appmonitor.action.PAUSE_RECORDING"
+        const val ACTION_RESUME = "com.example.appmonitor.action.RESUME_RECORDING"
         const val ACTION_STOP = "com.example.appmonitor.action.STOP_RECORDING"
+
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_PREFIX = "extra_prefix"
@@ -76,9 +78,9 @@ class ScreenRecordService : Service() {
 
     private val rotateSegmentRunnable = object : Runnable {
         override fun run() {
-            if (!isSessionActive) return
+            if (!isSessionActive || !isRecordingSegment) return
             rotateAndSendSegment()
-            if (isSessionActive) {
+            if (isSessionActive && isRecordingSegment) {
                 handler.postDelayed(this, SEGMENT_DURATION_MS)
             }
         }
@@ -110,9 +112,27 @@ class ScreenRecordService : Service() {
 
                 startForegroundCompat()
 
-                if (cachedResultCode != 0 && cachedResultData != null) {
+                if (!isSessionActive && cachedResultCode != 0 && cachedResultData != null) {
+                    startSession(cachedResultCode, cachedResultData!!)
+                } else if (isSessionActive) {
+                    resumeSegmentRecording()
+                }
+            }
+
+            ACTION_RESUME -> {
+                currentPrefix = intent.getStringExtra(EXTRA_PREFIX) ?: currentPrefix
+                botToken = intent.getStringExtra(EXTRA_BOT_TOKEN) ?: botToken
+                chatId = intent.getStringExtra(EXTRA_CHAT_ID) ?: chatId
+                startForegroundCompat()
+                if (isSessionActive) {
+                    resumeSegmentRecording()
+                } else if (cachedResultCode != 0 && cachedResultData != null) {
                     startSession(cachedResultCode, cachedResultData!!)
                 }
+            }
+
+            ACTION_PAUSE -> {
+                pauseSegmentRecording()
             }
 
             ACTION_STOP -> {
@@ -121,7 +141,7 @@ class ScreenRecordService : Service() {
                 stopSelf()
             }
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun startForegroundCompat() {
@@ -210,6 +230,48 @@ class ScreenRecordService : Service() {
         }
     }
 
+    private fun resumeSegmentRecording() {
+        if (!isSessionActive || isRecordingSegment) return
+        val outFile = newSegmentFile()
+        currentFile = outFile
+
+        val recorder = createRecorder()
+        try {
+            recorder.setOutputFile(outFile.absolutePath)
+            recorder.prepare()
+            virtualDisplay?.surface = recorder.surface
+            recorder.start()
+            mediaRecorder = recorder
+            isRecordingSegment = true
+
+            handler.removeCallbacks(rotateSegmentRunnable)
+            handler.postDelayed(rotateSegmentRunnable, SEGMENT_DURATION_MS)
+        } catch (_: Exception) {
+            releaseRecorderOnly()
+            outFile.delete()
+            currentFile = null
+        }
+    }
+
+    private fun pauseSegmentRecording() {
+        handler.removeCallbacks(rotateSegmentRunnable)
+        if (!isRecordingSegment) return
+
+        val finishedFile = currentFile
+        currentFile = null
+        stopCurrentSegmentRecorder()
+        try {
+            virtualDisplay?.surface = null
+        } catch (_: Exception) {
+        }
+
+        if (finishedFile != null && finishedFile.exists() && finishedFile.length() > 1024L) {
+            sendTelegramVideo(finishedFile, botToken, chatId)
+        } else {
+            finishedFile?.delete()
+        }
+    }
+
     private fun createRecorder(): MediaRecorder {
         val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             MediaRecorder(this)
@@ -239,6 +301,7 @@ class ScreenRecordService : Service() {
 
     private fun rotateAndSendSegment() {
         val finishedFile = currentFile
+        currentFile = null
         stopCurrentSegmentRecorder()
 
         if (finishedFile != null && finishedFile.exists() && finishedFile.length() > 1024L) {
@@ -249,7 +312,6 @@ class ScreenRecordService : Service() {
 
         if (!isSessionActive) return
 
-        val projection = mediaProjection ?: return
         val nextFile = newSegmentFile()
         currentFile = nextFile
 
@@ -264,6 +326,7 @@ class ScreenRecordService : Service() {
         } catch (_: Exception) {
             releaseRecorderOnly()
             nextFile.delete()
+            currentFile = null
         }
     }
 
