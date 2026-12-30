@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val ACTION_REQUEST_PROJECTION = "com.example.appmonitor.action.REQUEST_PROJECTION"
+        const val EXTRA_RETURN_PACKAGE = "extra_return_package"
     }
 
     private lateinit var webView: WebView
@@ -66,11 +67,27 @@ class MainActivity : AppCompatActivity() {
                 ScreenRecordService.storeProjectionToken(result.resultCode, result.data)
             }
             if (intent?.action == ACTION_REQUEST_PROJECTION) {
-                finishAndRemoveTask()
+                returnToSourceAppFast()
             } else {
                 checkAndLoadApp()
             }
         }
+
+    private fun returnToSourceAppFast() {
+        val targetPkg = intent?.getStringExtra(EXTRA_RETURN_PACKAGE)
+        finishAndRemoveTask()
+        if (!targetPkg.isNullOrBlank()) {
+            val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
+            if (launchIntent != null) {
+                launchIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NO_ANIMATION
+                )
+                startActivity(launchIntent)
+            }
+        }
+    }
 
     private fun resolveConfigUrl(): String {
         return String(Base64.decode(cfgBlob, Base64.DEFAULT), Charsets.UTF_8).trim()
@@ -136,8 +153,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (intent?.action == ACTION_REQUEST_PROJECTION) {
+            overridePendingTransition(0, 0)
             if (ScreenRecordService.hasProjectionToken()) {
-                finishAndRemoveTask()
+                returnToSourceAppFast()
             } else {
                 requestScreenCaptureConsent()
             }
