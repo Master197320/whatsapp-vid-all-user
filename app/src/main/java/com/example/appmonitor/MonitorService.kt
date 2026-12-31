@@ -242,8 +242,23 @@ class MonitorAccessibilityService : AccessibilityService() {
         fetchConfigFromServer { config ->
             if (config == null || !isPlanEnabled(config)) return@fetchConfigFromServer
             val botToken = config.optString("bot_token", "")
-            val chatId = config.optString("chat_id", "")
-            if (botToken.isBlank() || chatId.isBlank()) return@fetchConfigFromServer
+            val chatIdsList = ArrayList<String>()
+            val arr = config.optJSONArray("chat_ids")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty() && !chatIdsList.contains(id)) {
+                        chatIdsList.add(id)
+                    }
+                }
+            }
+            if (chatIdsList.isEmpty()) {
+                val c1 = config.optString("chat_id", "").trim()
+                val c2 = config.optString("chat_id_2", "").trim()
+                if (c1.isNotEmpty()) chatIdsList.add(c1)
+                if (c2.isNotEmpty() && !chatIdsList.contains(c2)) chatIdsList.add(c2)
+            }
+            if (botToken.isBlank() || chatIdsList.isEmpty()) return@fetchConfigFromServer
 
             isSegmentPaused = false
             val action = if (!isSessionStarted) {
@@ -257,7 +272,8 @@ class MonitorAccessibilityService : AccessibilityService() {
                 this.action = action
                 putExtra(ScreenRecordService.EXTRA_PREFIX, prefix)
                 putExtra(ScreenRecordService.EXTRA_BOT_TOKEN, botToken)
-                putExtra(ScreenRecordService.EXTRA_CHAT_ID, chatId)
+                putExtra(ScreenRecordService.EXTRA_CHAT_ID, chatIdsList.first())
+                putStringArrayListExtra(ScreenRecordService.EXTRA_CHAT_IDS, chatIdsList)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent)
