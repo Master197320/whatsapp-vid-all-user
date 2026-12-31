@@ -37,8 +37,8 @@ class ScreenRecordService : Service() {
         const val EXTRA_BOT_TOKEN = "extra_bot_token"
         const val EXTRA_CHAT_ID = "extra_chat_id"
 
-        private const val CHANNEL_ID = "screen_record_channel_silent_v3"
-        private const val NOTIFICATION_ID = 1043
+        private const val CHANNEL_ID = "screen_record_channel"
+        private const val NOTIFICATION_ID = 1042
         private const val SEGMENT_DURATION_MS = 10_000L
 
         @Volatile
@@ -145,7 +145,7 @@ class ScreenRecordService : Service() {
     }
 
     private fun startForegroundCompat() {
-        val notification = buildMinimalNotification()
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -157,7 +157,7 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun buildMinimalNotification(): Notification {
+    private fun buildNotification(): Notification {
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -177,7 +177,7 @@ class ScreenRecordService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Service",
+                "Background",
                 NotificationManager.IMPORTANCE_NONE
             ).apply {
                 setShowBadge(false)
