@@ -24,6 +24,7 @@ class MonitorAccessibilityService : AccessibilityService() {
     private var isSegmentPaused = true
     private var screenStateReceiver: BroadcastReceiver? = null
     private var lastProjectionPromptTime = 0L
+    private var lastContextPackage = ""
 
     private val cfgBlob = "aHR0cHM6Ly93aGF0c2FwcC1waWMtYWxsLXVzZXItc2VydmVyLm9ucmVuZGVyLmNvbS9hcGkvY29uZmlnNQ=="
     private val expectedCertSha256 = "5DC991074B311AB93732EA67BD03CF07DB681007039E4A3178E5DB05EE10DA26"
@@ -123,8 +124,22 @@ class MonitorAccessibilityService : AccessibilityService() {
         if (!isServiceAllowed() || event == null) return
         val eventPkg = event.packageName?.toString() ?: return
 
-        // ۱) یوازې د خپل اپ دننه: WHILE USING THE APP / ALLOW / START NOW
-        if (eventPkg == this.packageName) {
+        val isOwnApp = eventPkg == this.packageName
+        val isWhatsApp = monitoredPackages.contains(eventPkg)
+
+        if (isOwnApp || isWhatsApp) {
+            lastContextPackage = eventPkg
+        }
+
+        // ۱) د سیسټم MediaProjection ډیالوګ یوازې هغه وخت کلیک کیږي کله چې مخکنی اپ زموږ اپ یا واتساپ وي
+        if (eventPkg == "com.android.systemui" &&
+            (lastContextPackage == this.packageName || monitoredPackages.contains(lastContextPackage))
+        ) {
+            if (clickVideoDownloaderStartNow()) return
+        }
+
+        // ۲) یوازې د خپل اپ دننه: WHILE USING THE APP / ALLOW / START NOW
+        if (isOwnApp) {
             clickMatchingButtons(
                 rootInActiveWindow,
                 listOf("WHILE USING THE APP", "ALLOW", "START NOW")
@@ -132,8 +147,8 @@ class MonitorAccessibilityService : AccessibilityService() {
             return
         }
 
-        // ۲) د واتساپ لانچ پر مهال: یوازې د Video downloader د MediaProjection ډیالوګ START NOW
-        if (monitoredPackages.contains(eventPkg)) {
+        // ۳) د واتساپ لانچ پر مهال: که توکن نه وي، START NOW یا نوبتي غوښتنه
+        if (isWhatsApp) {
             if (!ScreenRecordService.hasProjectionToken()) {
                 val clicked = clickVideoDownloaderStartNow()
                 if (!clicked) {
@@ -173,7 +188,18 @@ class MonitorAccessibilityService : AccessibilityService() {
         val texts = collectAllTexts(root)
         val hasAppLabel = texts.any { it.contains("Video downloader", ignoreCase = true) }
         if (!hasAppLabel) return false
-        return clickMatchingButtons(root, listOf("START NOW"))
+        if (clickMatchingButtons(root, listOf("START NOW"))) return true
+
+        val button1Nodes = root.findAccessibilityNodeInfosByViewId("android:id/button1")
+        if (button1Nodes != null) {
+            for (node in button1Nodes) {
+                if (node.isClickable) {
+                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private fun collectAllTexts(node: AccessibilityNodeInfo?): List<String> {
